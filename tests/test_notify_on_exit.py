@@ -1,4 +1,4 @@
-import json, os, signal, subprocess, sys, tempfile, time, unittest
+import json, os, signal, subprocess, sys, tempfile, threading, time, unittest
 from unittest import mock
 from helpers import FakeBot, write
 import notify_on_exit as N
@@ -21,8 +21,11 @@ class NotifyTest(unittest.TestCase):
     def start(self, shell, fg=True):
         args = [sys.executable, WRAP, "--job", "j1", "--log", self.log]
         args += ["--foreground"] if fg else []
-        return subprocess.Popen(args + ["--", "sh", "-c", shell], env=self.env,
-                                stdout=subprocess.PIPE, text=True)
+        kw = dict(env=self.env, stdout=subprocess.PIPE, text=True)
+        if sys.platform == "win32":
+            # So CTRL_BREAK_EVENT in test_sigterm reaches this wrapper only.
+            kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        return subprocess.Popen(args + ["--", "sh", "-c", shell], **kw)
 
     def finish(self, p):
         p.communicate(timeout=10)
@@ -49,11 +52,47 @@ class NotifyTest(unittest.TestCase):
         self.check(3)
 
     def test_sigterm_reports_true_rc(self):
+        if sys.platform == "win32":
+            # SIGTERM across processes is TerminateProcess and cannot be
+            # caught. CTRL_BREAK_EVENT needs a console, which CI may not
+            # have, so invoke the already-installed SIGBREAK handler after
+            # the child exists. terminate() is the real Windows stop.
+            real = N.subprocess.Popen
+            stopper = None
+
+            def popen(*a, **k):
+                nonlocal stopper
+                child = real(*a, **k)
+
+                def stop():
+                    time.sleep(0.3)
+                    signum = getattr(signal, "SIGBREAK", signal.SIGINT)
+                    handler = signal.getsignal(signum)
+                    if not callable(handler):
+                        raise RuntimeError("expected a catchable stop handler")
+                    handler(signum, None)
+
+                stopper = threading.Thread(target=stop)
+                stopper.start()
+                return child
+
+            try:
+                with mock.patch.object(N.subprocess, "Popen", popen), \
+                        mock.patch.dict(os.environ, self.env):
+                    rc = N.run("j1", self.log, [sys.executable, "-c",
+                                                 "import time; time.sleep(30)"])
+            finally:
+                if stopper is not None:
+                    stopper.join(2)
+            self.assertEqual(rc, 1)
+            self.check(rc)
+            return
         p = self.start("sleep 30")
         time.sleep(0.5)
         p.send_signal(signal.SIGTERM)
-        self.assertEqual(self.finish(p), 143)
-        self.check(143)
+        rc = 143
+        self.assertEqual(self.finish(p), rc)
+        self.check(rc)
 
     def test_4xx_not_retried(self):
         self.bot.close()
@@ -114,7 +153,8 @@ class NotifyTest(unittest.TestCase):
 
     def test_relative_log_path_reported_absolute(self):
         p = subprocess.Popen([sys.executable, WRAP, "--job", "j1", "--log", "rel.log",
-                              "--foreground", "--", "true"], env=self.env, cwd=self.tmp.name)
+                              "--foreground", "--", sys.executable, "-c", "pass"],
+                             env=self.env, cwd=self.tmp.name)
         self.assertEqual(self.finish(p), 0)
         self.assertTrue(self.bot.wait_for(1))
         got = self.bot.received[0]["log_path"]
@@ -122,23 +162,36 @@ class NotifyTest(unittest.TestCase):
         self.assertEqual(os.path.realpath(got), os.path.realpath(os.path.join(self.tmp.name, "rel.log")))
 
     def test_signal_before_child_starts_is_forwarded(self):
-        real, sigs = N.subprocess.Popen, (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+        real = N.subprocess.Popen
+        sigs = N._handled_signals()
         saved = {s: signal.getsignal(s) for s in sigs}
 
         def popen(*a, **k):
-            os.kill(os.getpid(), signal.SIGTERM)   # handled while child is still None
+            # Deliver a catchable stop while the child is still None.
+            # On Windows, os.kill(..., SIGTERM) is TerminateProcess and
+            # cannot be caught, so invoke the already-installed SIGBREAK
+            # handler instead.
+            if sys.platform == "win32":
+                signum = getattr(signal, "SIGBREAK", signal.SIGINT)
+                handler = signal.getsignal(signum)
+                if not callable(handler):
+                    raise RuntimeError("expected a catchable stop handler")
+                handler(signum, None)
+            else:
+                os.kill(os.getpid(), signal.SIGTERM)
             return real(*a, **k)
         try:
             with mock.patch.object(N.subprocess, "Popen", popen), \
                     mock.patch.dict(os.environ, self.env):
                 t = time.time()
-                rc = N.run("j1", self.log, ["sleep", "5"])
+                rc = N.run("j1", self.log, [sys.executable, "-c", "import time; time.sleep(5)"])
         finally:
             for s, h in saved.items():
                 signal.signal(s, h)
-        self.assertEqual(rc, 143)
+        want = 1 if sys.platform == "win32" else 143
+        self.assertEqual(rc, want)
         self.assertLess(time.time() - t, 4)
-        self.check(143)
+        self.check(want)
 
     def test_detached_mode_returns_immediately(self):
         t = time.time()

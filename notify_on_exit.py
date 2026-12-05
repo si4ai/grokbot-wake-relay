@@ -4,16 +4,21 @@
 usage: notify_on_exit.py --job NAME --log PATH [--foreground] -- CMD [ARGS...]
 
 Sends {"kind": "job_done", "id", "job", "exit_code", "log_path"} -- never log contents.
-A signal-killed command reports 128+signum (TERM -> 143), including when the
-wrapper itself gets SIGTERM/SIGINT/SIGHUP (it forwards the signal, then reports).
+A signal-killed command reports 128+signum on POSIX (TERM -> 143), including when
+the wrapper itself gets SIGTERM/SIGINT/SIGHUP (it forwards the signal, then reports).
+On Windows the wrapper forwards with terminate() or kill() and reports the child's
+status as the platform returns it (TerminateProcess is typically 1, not 143).
 Target (env): NOTIFY_URL_FILE (file holding the relay /event URL or a bot webhook URL)
 and optional NOTIFY_KEY_FILE (bearer key). Neither value is ever printed.
 Retries: 5xx and network errors (NOTIFY_BACKOFF base, 4 tries). Other 4xx are not
 retried, except a 400 whose body says "rate limit": that is the platform's temporary
 run-rate rejection, retried over minutes (NOTIFY_RATE_BACKOFF base 15 s, 5 more tries).
-Gaps: POSIX only; if the wrapper itself is SIGKILLed, nothing is sent.
+Gaps: if the wrapper itself is SIGKILLed, or hard-killed with TerminateProcess,
+nothing is sent.
 """
 import argparse, json, os, random, signal, subprocess, sys, time, urllib.error, urllib.request, uuid
+
+IS_WIN = sys.platform == "win32"
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -69,6 +74,55 @@ def notify(payload, retries=4, backoff=1.0, rate_retries=5, rate_backoff=15.0):
     return False
 
 
+def _handled_signals():
+    """Signals the wrapper can catch and forward. SIGHUP is POSIX-only."""
+    sigs = [signal.SIGTERM, signal.SIGINT]
+    for name in ("SIGHUP", "SIGBREAK"):
+        value = getattr(signal, name, None)
+        if value is not None and value not in sigs:
+            sigs.append(value)
+    return tuple(sigs)
+
+
+def _child_kwargs():
+    """New process group on every platform, so a signal reaches the child."""
+    if IS_WIN:
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return {"stdin": subprocess.DEVNULL, "creationflags": flags} if flags else {"stdin": subprocess.DEVNULL}
+    return {"stdin": subprocess.DEVNULL, "start_new_session": True}
+
+
+def _detach_kwargs():
+    """Re-exec the wrapper so the caller's wait can end."""
+    if IS_WIN:
+        flags = 0
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        flags |= getattr(subprocess, "DETACHED_PROCESS", 0)
+        flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        if flags:
+            kw["creationflags"] = flags
+        return kw
+    return {"start_new_session": True, "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+
+
+def _stop_child(child, signum):
+    """Forward a caught signal to the child. Windows has no killpg."""
+    if child is None:
+        return
+    try:
+        if IS_WIN:
+            if signum in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGBREAK", None)):
+                child.terminate()
+            else:
+                child.kill()
+        else:
+            os.killpg(child.pid, signum)
+    except (ProcessLookupError, OSError):
+        pass
+
+
 def run(job, log_path, cmd):
     child, early = None, []
 
@@ -76,16 +130,13 @@ def run(job, log_path, cmd):
         if child is None:              # signal arrived before the child existed
             early.append(signum)
             return
-        try:
-            os.killpg(child.pid, signum)
-        except ProcessLookupError:
-            pass
-    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        _stop_child(child, signum)
+    for s in _handled_signals():
         signal.signal(s, forward)      # installed before the child starts
 
     with open(log_path, "ab") as log:
         child = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, start_new_session=True)
+                                 **_child_kwargs())
     for signum in early:
         forward(signum, None)
 
@@ -115,8 +166,7 @@ def main(argv=None):
     # Detach: re-exec ourselves in a new session so the caller's run can end.
     me = [sys.executable, os.path.abspath(__file__), "--job", a.job, "--log", a.log,
           "--foreground", "--", *cmd]
-    proc = subprocess.Popen(me, start_new_session=True, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(me, **_detach_kwargs())
     print(proc.pid)
     return 0
 
