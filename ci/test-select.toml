@@ -1,0 +1,18 @@
+# Path map for test.yml. A file that matches no rule runs no
+# path-selected job, and does not fail for being unlisted (README,
+# LICENSE, .gitignore). test_windows is not path-selected: it runs the
+# full suite on every merge into main.
+#
+# Schema:
+#   [[rule]]
+#   paths = ["repo-relative glob", ...]
+#   jobs  = ["job", ...]
+
+[[rule]]
+paths = [
+  "*.py",
+  "tests/**",
+  "ci/**",
+  ".github/**",
+]
+jobs = ["test"]
