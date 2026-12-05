@@ -21,8 +21,11 @@ class NotifyTest(unittest.TestCase):
     def start(self, shell, fg=True):
         args = [sys.executable, WRAP, "--job", "j1", "--log", self.log]
         args += ["--foreground"] if fg else []
-        return subprocess.Popen(args + ["--", "sh", "-c", shell], env=self.env,
-                                stdout=subprocess.PIPE, text=True)
+        kw = dict(env=self.env, stdout=subprocess.PIPE, text=True)
+        if sys.platform == "win32":
+            # So CTRL_BREAK_EVENT in test_sigterm reaches this wrapper only.
+            kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        return subprocess.Popen(args + ["--", "sh", "-c", shell], **kw)
 
     def finish(self, p):
         p.communicate(timeout=10)
@@ -137,7 +140,18 @@ class NotifyTest(unittest.TestCase):
         saved = {s: signal.getsignal(s) for s in sigs}
 
         def popen(*a, **k):
-            os.kill(os.getpid(), signal.SIGTERM)   # handled while child is still None
+            # Deliver a catchable stop while the child is still None.
+            # On Windows, os.kill(..., SIGTERM) is TerminateProcess and
+            # cannot be caught, so invoke the already-installed SIGBREAK
+            # handler instead.
+            if sys.platform == "win32":
+                signum = getattr(signal, "SIGBREAK", signal.SIGINT)
+                handler = signal.getsignal(signum)
+                if not callable(handler):
+                    raise RuntimeError("expected a catchable stop handler")
+                handler(signum, None)
+            else:
+                os.kill(os.getpid(), signal.SIGTERM)
             return real(*a, **k)
         try:
             with mock.patch.object(N.subprocess, "Popen", popen), \
