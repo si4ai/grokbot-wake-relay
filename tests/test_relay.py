@@ -278,7 +278,7 @@ class CrashTest(unittest.TestCase):
                 while bot.hits < 1 and time.time() < end:
                     time.sleep(0.02)
                 self.assertGreaterEqual(bot.hits, 1)
-                p.send_signal(signal.SIGKILL); p.wait()
+                p.kill(); p.wait()
             finally:
                 p.kill(); p.wait()
             bot.script = []                           # bot healthy again

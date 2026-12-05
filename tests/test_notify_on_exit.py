@@ -51,9 +51,18 @@ class NotifyTest(unittest.TestCase):
     def test_sigterm_reports_true_rc(self):
         p = self.start("sleep 30")
         time.sleep(0.5)
-        p.send_signal(signal.SIGTERM)
-        self.assertEqual(self.finish(p), 143)
-        self.check(143)
+        if sys.platform == "win32":
+            # SIGTERM across processes is TerminateProcess and cannot be
+            # caught. CTRL_BREAK_EVENT is the catchable stop in a new
+            # process group; the child then exits with terminate()'s status.
+            p.send_signal(signal.CTRL_BREAK_EVENT)
+            rc = self.finish(p)
+            self.assertEqual(rc, 1)
+        else:
+            p.send_signal(signal.SIGTERM)
+            rc = 143
+            self.assertEqual(self.finish(p), rc)
+        self.check(rc)
 
     def test_4xx_not_retried(self):
         self.bot.close()
@@ -114,7 +123,8 @@ class NotifyTest(unittest.TestCase):
 
     def test_relative_log_path_reported_absolute(self):
         p = subprocess.Popen([sys.executable, WRAP, "--job", "j1", "--log", "rel.log",
-                              "--foreground", "--", "true"], env=self.env, cwd=self.tmp.name)
+                              "--foreground", "--", sys.executable, "-c", "pass"],
+                             env=self.env, cwd=self.tmp.name)
         self.assertEqual(self.finish(p), 0)
         self.assertTrue(self.bot.wait_for(1))
         got = self.bot.received[0]["log_path"]
@@ -122,7 +132,8 @@ class NotifyTest(unittest.TestCase):
         self.assertEqual(os.path.realpath(got), os.path.realpath(os.path.join(self.tmp.name, "rel.log")))
 
     def test_signal_before_child_starts_is_forwarded(self):
-        real, sigs = N.subprocess.Popen, (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+        real = N.subprocess.Popen
+        sigs = N._handled_signals()
         saved = {s: signal.getsignal(s) for s in sigs}
 
         def popen(*a, **k):
@@ -132,13 +143,14 @@ class NotifyTest(unittest.TestCase):
             with mock.patch.object(N.subprocess, "Popen", popen), \
                     mock.patch.dict(os.environ, self.env):
                 t = time.time()
-                rc = N.run("j1", self.log, ["sleep", "5"])
+                rc = N.run("j1", self.log, [sys.executable, "-c", "import time; time.sleep(5)"])
         finally:
             for s, h in saved.items():
                 signal.signal(s, h)
-        self.assertEqual(rc, 143)
+        want = 1 if sys.platform == "win32" else 143
+        self.assertEqual(rc, want)
         self.assertLess(time.time() - t, 4)
-        self.check(143)
+        self.check(want)
 
     def test_detached_mode_returns_immediately(self):
         t = time.time()
