@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import importlib.util
 import re
-import tomllib
 import unittest
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10: the gate itself runs on the runner's python3
+    raise unittest.SkipTest("tomllib needs Python 3.11 or newer")
 
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("gate_plan", ROOT / "ci" / "gate_plan.py")
