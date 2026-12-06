@@ -1,0 +1,5 @@
+# The jobs test.yml plans for each event; ci/gate_plan.py reads this.
+# test is path-selected (the select flag, ci/test-select.toml);
+# test_windows runs on every merge into main.
+flagged = ["test"]
+into_main = ["test_windows"]
